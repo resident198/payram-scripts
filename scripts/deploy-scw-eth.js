@@ -7,6 +7,11 @@
  *           PAYRAM_FUND_COLLECTOR (cold wallet address). Optional: PAYRAM_MNEMONIC or mnemonic file path,
  *           PAYRAM_SCW_NAME, PAYRAM_BLOCKCHAIN_CODE (default ETH).
  *
+ * PayRam 3.0 EVM factories also require operator fee settings. Optional env vars:
+ *           PAYRAM_OPERATOR_FEE_ADMIN (default: deployer address),
+ *           PAYRAM_OPERATOR_FEE_COLLECTOR (default: deployer address),
+ *           PAYRAM_OPERATOR_FEE_BPS (default: 0).
+ *
  * Run from repo root: node scripts/deploy-scw-eth.js
  * Dependencies: npm install ethers (in scripts/)
  */
@@ -25,6 +30,9 @@ const PAYRAM_SCW_NAME = process.env.PAYRAM_SCW_NAME || 'Headless SCW';
 const PAYRAM_BLOCKCHAIN_CODE = process.env.PAYRAM_BLOCKCHAIN_CODE || 'ETH';
 const PAYRAM_MNEMONIC = process.env.PAYRAM_MNEMONIC;
 const PAYRAM_MNEMONIC_FILE = process.env.PAYRAM_MNEMONIC_FILE || path.join(__dirname, '..', '.payraminfo', 'headless-wallet-secret.txt');
+const PAYRAM_OPERATOR_FEE_ADMIN = process.env.PAYRAM_OPERATOR_FEE_ADMIN;
+const PAYRAM_OPERATOR_FEE_COLLECTOR = process.env.PAYRAM_OPERATOR_FEE_COLLECTOR;
+const PAYRAM_OPERATOR_FEE_BPS = process.env.PAYRAM_OPERATOR_FEE_BPS || '0';
 
 function getToken() {
   if (PAYRAM_ACCESS_TOKEN) return PAYRAM_ACCESS_TOKEN;
@@ -42,6 +50,55 @@ function getMnemonic() {
   const file = path.isAbsolute(PAYRAM_MNEMONIC_FILE) ? PAYRAM_MNEMONIC_FILE : path.join(process.cwd(), PAYRAM_MNEMONIC_FILE);
   if (fs.existsSync(file)) return fs.readFileSync(file, 'utf8').trim().split('\n')[0].trim();
   return null;
+}
+
+function readAddress(value, defaultValue, label) {
+  const address = (value || defaultValue || '').trim();
+  if (!/^0x[a-fA-F0-9]{40}$/.test(address)) {
+    throw new Error(`${label} must be a valid 0x address`);
+  }
+  return address;
+}
+
+function readBasisPoints(value) {
+  const bps = Number((value || '0').trim());
+  if (!Number.isInteger(bps) || bps < 0 || bps > 10000) {
+    throw new Error('PAYRAM_OPERATOR_FEE_BPS must be an integer between 0 and 10000');
+  }
+  return bps;
+}
+
+function buildCreateFundSweeperArgs(abi, values) {
+  const createFn = abi.find((item) => item?.type === 'function' && item?.name === 'createFundSweeperContract');
+  if (!createFn) {
+    throw new Error('Factory ABI missing createFundSweeperContract');
+  }
+
+  // Build args from the ABI input names so the script works with both legacy factories
+  // and PayRam 3.0 factories:
+  //   createFundSweeperContract(address fundCollector, bytes32 salt,
+  //     address operatorFeeAdmin, address operatorFeeCollector, uint16 operatorFeeBps)
+  const argByName = {
+    fundCollector: values.fundCollector,
+    _fundCollector: values.fundCollector,
+    salt: values.salt,
+    _salt: values.salt,
+    operatorFeeAdmin: values.operatorFeeAdmin,
+    _operatorFeeAdmin: values.operatorFeeAdmin,
+    operatorFeeCollector: values.operatorFeeCollector,
+    _operatorFeeCollector: values.operatorFeeCollector,
+    operatorFeeBps: values.operatorFeeBps,
+    _operatorFeeBps: values.operatorFeeBps,
+  };
+
+  const args = (createFn.inputs || []).map((input) => {
+    if (!(input.name in argByName)) {
+      throw new Error(`Unmapped createFundSweeperContract input: ${input.name || '<unnamed>'} (${input.type})`);
+    }
+    return argByName[input.name];
+  });
+
+  return { createFn, args };
 }
 
 async function main() {
@@ -102,10 +159,25 @@ async function main() {
   // 3) Salt bytes32 (same idea as frontend: keccak256 of random)
   const salt = ethers.keccak256(ethers.toUtf8Bytes(`${Date.now()}-${Math.random().toString(36).slice(2)}`));
 
-  // 4) Call createFundSweeperContract(salt, fundCollector)
+  // 4) Call createFundSweeperContract using the ABI-provided argument order.
+  const operatorFeeAdmin = readAddress(PAYRAM_OPERATOR_FEE_ADMIN, deployerAddress, 'PAYRAM_OPERATOR_FEE_ADMIN');
+  const operatorFeeCollector = readAddress(PAYRAM_OPERATOR_FEE_COLLECTOR, deployerAddress, 'PAYRAM_OPERATOR_FEE_COLLECTOR');
+  const operatorFeeBps = readBasisPoints(PAYRAM_OPERATOR_FEE_BPS);
+  const { createFn, args } = buildCreateFundSweeperArgs(abi, {
+    fundCollector,
+    salt,
+    operatorFeeAdmin,
+    operatorFeeCollector,
+    operatorFeeBps,
+  });
+
   const contract = new ethers.Contract(factoryAddress, abi, signer);
   console.log('Sending deploy tx (createFundSweeperContract)...');
-  const tx = await contract.createFundSweeperContract(salt, fundCollector, { gasLimit: 500000n });
+  console.log(
+    'createFundSweeperContract args:',
+    createFn.inputs.map((input, i) => `${input.name || input.type}=${args[i]}`).join(', ')
+  );
+  const tx = await contract.createFundSweeperContract(...args, { gasLimit: 500000n });
   console.log('Tx sent, waiting for confirmation:', tx.hash);
   const receipt = await tx.wait();
   const txHash = receipt.hash;
